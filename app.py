@@ -7,7 +7,11 @@ from engine import Config, simulate, generate_references, select_references, all
 
 st.set_page_config(page_title='Inventory Decision Attribution',page_icon='📦',layout='wide')
 st.sidebar.title('Navigation')
-page=st.sidebar.radio('Go to', ['Analysis dashboard', 'Methodology & computation'], key='app_page')
+page=st.sidebar.radio('Go to', ['Analysis dashboard', 'Inventory policy simulation', 'Methodology & computation'], key='app_page')
+if page == 'Inventory policy simulation':
+    from policy_simulation_page import show_policy_simulation
+    show_policy_simulation()
+    st.stop()
 if page == 'Methodology & computation':
     from methodology import show_methodology
     show_methodology()

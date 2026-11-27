@@ -23,3 +23,31 @@ The app provides editable example data if you have not uploaded files. The algor
 ## Methodology page
 
 Use **Navigation → Methodology & computation** in the sidebar for a detailed explanation of the actual objective, simulation, reference search and selection, lead-time counterfactuals, Shapley estimation, uncertainty, endpoints, and interpretation. The page is implemented in `methodology.py`.
+
+## Inventory Policy Simulation & Evaluation (new)
+
+From the sidebar choose **Inventory policy simulation**. Supply a chronological CSV with a
+`demand` column and optionally a `period` (0-based consecutive) or regularly spaced
+`date` column. A synthetic example is provided. Configure forecasting model (moving
+average, ridge, random forest, gradient boosting, MLP), lag window `W`, lead time `L`,
+review interval `I`, safety coefficient `alpha`, initial on-hand inventory, first
+training length, test-window length and stockout objective weight.
+
+The new module conducts **expanding-window rolling-origin backtests**. Forecasting
+models are refit before each window, and test windows do not overlap. At a review
+period `t`, immediately after demand, the algorithm uses a recursive `L+I` step
+forecast and computes (1) projected end-of-`t+L` inventory, including prior pipeline
+receipts, and (2) target demand for periods `t+L+1` through `t+L+I` multiplied
+by `1+alpha`. The nonnegative, rounded-up order arrives at the **start of period
+`t+L+1`**. Order times are relative to each test window's start.
+
+Each window resets to the specified initial inventory and starts with **no
+outstanding orders**. During the test period only fulfilled sales, not hidden
+unmet demand, enter the forecast lag history. The uploaded data is assumed to be
+uncensored demand for ground-truth evaluation. Results include stockout frequency,
+fill rate, normalized average inventory, composite objective, trajectory charts,
+and downloadable CSV reports. Across-window histograms/quantiles are descriptive,
+not independent-replicate confidence intervals.
+
+The prior **Analysis dashboard** and **Methodology & computation** pages remain
+available and unchanged in their computational behavior.
