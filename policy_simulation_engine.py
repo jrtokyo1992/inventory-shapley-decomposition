@@ -24,6 +24,8 @@ class PolicySettings:
     initial_train_periods: int = 200
     seed: int = 42
     stockout_weight: float = .6
+    max_windows: int | None = None
+    window_selection: str = "Most recent"
     initial_pipeline: tuple = ()   # (relative_receipt_period, qty), optional
 
 
@@ -66,6 +68,24 @@ class DemandForecaster:
         self.fitted.fit(X,y)
         return self
 
+    def training_predictions(self, history):
+        """In-sample one-step fitted values with actual W past training observations.
+
+        Descriptive fit diagnostic only, not leakage-free validation.
+        """
+        a=np.asarray(history,float)
+        W=self.window
+        if len(a)<W+2:
+            raise ValueError("Not enough observations for training accuracy")
+        X=np.array([a[i-W:i] for i in range(W,len(a))])
+        if self.model_name=="Moving average":
+            return X.mean(axis=1)
+        if self.model_name=="MLP":
+            pred=np.asarray(self.fitted.predict(X/self.scale),float)*self.scale
+        else:
+            pred=np.asarray(self.fitted.predict(X),float)
+        return np.maximum(0.,pred)
+
     def predict_next(self, history):
         h=np.asarray(history[-self.window:],float)
         if len(h)!=self.window:
@@ -89,6 +109,22 @@ class DemandForecaster:
         return np.asarray(preds,float)
 
 
+def accuracy_metrics(actual, predicted, prefix):
+    """Point forecast diagnostics. WAPE uses total actual demand as denominator."""
+    actual=np.asarray(actual,dtype=float)
+    predicted=np.asarray(predicted,dtype=float)
+    valid=np.isfinite(actual)&np.isfinite(predicted)
+    actual=actual[valid];predicted=predicted[valid]
+    if len(actual)==0:
+        return {f"{prefix}_rmse":np.nan, f"{prefix}_mae":np.nan,
+                f"{prefix}_wape":np.nan, f"{prefix}_bias":np.nan}
+    err=predicted-actual
+    return {f"{prefix}_rmse":float(np.sqrt(np.mean(err**2))),
+            f"{prefix}_mae":float(np.mean(np.abs(err))),
+            f"{prefix}_wape":float(np.sum(np.abs(err))/np.sum(actual)) if np.sum(actual)>0 else np.nan,
+            f"{prefix}_bias":float(np.mean(err))}
+
+
 def one_window(demand, test_start, test_end, settings, fitted=None, run_id=1):
     y=validate_series(demand)
     W,L,I=settings.context_window,settings.lead_time,settings.review_interval
@@ -106,9 +142,14 @@ def one_window(demand, test_start, test_end, settings, fitted=None, run_id=1):
     # Before test_start: actual demand is observable, and inventory never existed in this simulation.
     # Within test: append fulfilled sales, not hidden unmet demand, to available history.
     lag_history=list(y[:test_start])
+    train_truth=y[W:test_start]
+    train_fitted=fitted.training_predictions(y[:test_start])
     records=[]
     for t in range(test_start,test_end):
         rel=t-test_start
+        # Genuine one-step-ahead forecast before observing this period's demand.
+        # Test-time lags contain previous fulfilled sales, not unseen true demand.
+        one_step_forecast=float(fitted.predict_next(lag_history))
         opening=on_hand
         receipt=pipeline.pop(rel,0.)
         available=opening+receipt
@@ -133,6 +174,7 @@ def one_window(demand, test_start, test_end, settings, fitted=None, run_id=1):
             pipeline[arrival_rel]=pipeline.get(arrival_rel,0.)+q
         records.append({'run':run_id,'period':t,'relative_period':rel,
                         'opening_inventory':opening,'receipts':receipt,'demand':d,
+                        'one_step_forecast':one_step_forecast,
                         'fulfilled_sales':sold,'lost_demand':missed,'ending_inventory':on_hand,
                         'stockout':int(missed>1e-9),'order_placed':q,
                         'order_epoch':int(is_review),'predicted_inventory_before_receipt':projected_end,
@@ -152,6 +194,8 @@ def one_window(demand, test_start, test_end, settings, fitted=None, run_id=1):
              'avg_demand':avg_d,'normalized_inventory':normalized,'loss':loss,
              'total_orders':float(trajectory.order_placed.sum()),
              'lost_units':float(trajectory.lost_demand.sum())}
+    summary.update(accuracy_metrics(train_truth,train_fitted,"train"))
+    summary.update(accuracy_metrics(trajectory.demand,trajectory.one_step_forecast,"test"))
     return summary,trajectory
 
 
@@ -168,6 +212,15 @@ def rolling_backtest(demand, settings, progress=None):
         raise ValueError("Training period must leave test observations")
     starts=list(range(settings.initial_train_periods,len(y),settings.test_horizon))
     starts=[s for s in starts if len(y)-s>=settings.test_horizon]
+    if settings.max_windows is not None:
+        if settings.max_windows < 1 or int(settings.max_windows) != settings.max_windows:
+            raise ValueError("Number of windows must be a positive integer")
+        if settings.window_selection not in ("Most recent", "Earliest"):
+            raise ValueError("Choose Most recent or Earliest windows")
+        if settings.window_selection=="Most recent":
+            starts=starts[-int(settings.max_windows):]
+        else:
+            starts=starts[:int(settings.max_windows)]
     if not starts:
         raise ValueError("Not enough observations for one complete test window")
     summaries=[]; trajectories=[]

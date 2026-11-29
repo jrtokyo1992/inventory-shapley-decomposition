@@ -49,5 +49,12 @@ fill rate, normalized average inventory, composite objective, trajectory charts,
 and downloadable CSV reports. Across-window histograms/quantiles are descriptive,
 not independent-replicate confidence intervals.
 
-The prior **Analysis dashboard** and **Methodology & computation** pages remain
-available and unchanged in their computational behavior.
+## Version 4: Diagnostics, run selection, and computation documentation
+
+- The **Methodology & computation** page now contains full mathematical and statistical documentation for the Inventory Policy Simulation & Evaluation page, including one-step accuracy definitions, recursive multi-step forecasts, order timing, inventory balances, rolling backtest construction, and limitations. The simulation page links to this documentation instead of repeating the long derivation.
+- Forecast diagnostics (per test run): in-sample training-fit **RMSE, MAE, WAPE, and signed bias**; out-of-sample **one-step** test RMSE, MAE, WAPE, and bias. Test predictions are made immediately before the period's demand is observed, with previous fulfilled sales in the lag context. The results are *not* directly multi-horizon recursive forecasting accuracy. WAPE is missing if total demand equals zero.
+- Histogram hover now displays the **value interval, number of windows, and constituent run IDs**. The word "Windows: 1" in the old chart was simply the number of windows in that histogram bin, not an identification of Run 1.
+- Completed backtest data is stored in Streamlit session state: selecting a different run no longer erases the charts. If a parameter or dataset changes, the last results remain visible but are explicitly marked **stale** until rerun.
+- Choose **number of chronological test windows** and whether to evaluate the **earliest** or **most recent** eligible complete non-overlapping windows. The maximum available count is floor((N - initial_training_periods) / test_window_length). For the "most recent" option, candidates remain anchored to the initial training boundary and any incomplete trailing window is excluded.
+
+The prior **Analysis dashboard** remains unchanged in its computational behavior.

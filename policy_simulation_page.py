@@ -33,12 +33,43 @@ def load_demand_table(raw):
     return data
 
 
-def histogram(df,field,name):
-    base=alt.Chart(df).mark_bar(color='#508b9d').encode(
-        x=alt.X(f'{field}:Q',bin=alt.Bin(maxbins=18),title=name),
-        y=alt.Y('count():Q',title='Number of test windows'),
-        tooltip=[alt.Tooltip('count():Q',title='Windows')])
-    st.altair_chart(base.properties(height=255),use_container_width=True)
+def histogram(df, field, name):
+    """Histogram bins with correct constituent run IDs (not a misleading count-only tooltip)."""
+    values=df[field].to_numpy(float)
+    if len(values)==0:return
+    if np.isclose(values.min(),values.max()):
+        half=max(abs(values[0])*.05, .005)
+        edges=np.array([values[0]-half, values[0]+half])
+    else:
+        edges=np.linspace(values.min()-1e-9, values.max()+1e-9, min(13,len(values)+1))
+    bins=np.clip(np.searchsorted(edges,values,side='right')-1,0,len(edges)-2)
+    rows=[]
+    for k in range(len(edges)-1):
+        mask=bins==k
+        if not mask.any():continue
+        runids=df.loc[mask,'run'].astype(int).tolist()
+        rows.append({'bin_start':float(edges[k]),'bin_end':float(edges[k+1]),
+                     'n_windows':len(runids),'runs':', '.join(map(str,runids)),
+                     'range':f'{edges[k]:.4f} – {edges[k+1]:.4f}'})
+    chart=alt.Chart(pd.DataFrame(rows)).mark_bar(color='#508b9d').encode(
+        x=alt.X('bin_start:Q',title=name,scale=alt.Scale(zero=False)),
+        x2='bin_end:Q',
+        y=alt.Y('n_windows:Q',title='Number of test windows',axis=alt.Axis(tickMinStep=1)),
+        tooltip=[alt.Tooltip('range:N',title='Value interval'),
+                 alt.Tooltip('n_windows:Q',title='Window count'),
+                 alt.Tooltip('runs:N',title='Run IDs')])
+    st.altair_chart(chart.properties(height=255),use_container_width=True)
+
+
+def results_signature(data, model, window, lead, interval, safety, initial, train,
+                      test, weight, n_windows, selection):
+    # Hash the actual data, not only the upload filename. If settings change,
+    # existing results are retained but marked stale until the user reruns.
+    import hashlib
+    payload=np.ascontiguousarray(data['demand'].to_numpy(float)).tobytes()
+    data_hash=hashlib.sha256(payload).hexdigest()
+    return (data_hash, model, int(window),int(lead),int(interval),float(safety),
+            float(initial),int(train),int(test),float(weight),int(n_windows),selection)
 
 
 def show_policy_simulation():
@@ -82,29 +113,58 @@ def show_policy_simulation():
         st.caption('Inventory weight = 1 − stockout weight. No model is trained on the test window; the model is retrained at each new window using an expanding training sample.')
         st.warning('The simulation starts each test window with the specified on-hand inventory and **no outstanding orders**. This makes windows comparable but creates a start-up transient. Use a sufficiently long test window and inspect initial-period effects.')
 
-    st.markdown('### 3 · Run rolling-origin evaluation')
-    st.latex(r'Q_t=\max\left\{0,\left\lceil (1+\alpha)\sum_{h=L+1}^{L+I}\hat D_{t+h|t}-\hat S_{t+L|t}\right\rceil\right\}')
-    st.caption('Orders are placed after demand in period t, only at test-relative periods 0, I, 2I, …; they arrive at the **start of t+L+1**. Existing future receipts are included in the projected stock; newly placed orders are not.')
     n_complete=max(0,(len(data)-int(train))//int(test))
-    st.caption(f'Available complete non-overlapping test windows: **{n_complete}**. Incomplete final window is excluded.')
-    if n_complete>50:
+    st.markdown('**Repeated evaluation design**')
+    select_a,select_b=st.columns(2)
+    with select_a:
+        selected_n=st.number_input('Number of chronological out-of-sample test windows',
+            min_value=1,max_value=max(1,n_complete),value=min(5,max(1,n_complete)),step=1,
+            key='sim_n_windows')
+    with select_b:
+        selection=st.selectbox('Which windows?',('Most recent','Earliest'),key='sim_window_selection',
+            help='Select from complete, non-overlapping windows after the initial training period.')
+    st.caption(f'{n_complete} complete windows available. The app uses {selected_n} '+
+               f'{selection.lower()} windows, preserving chronological run IDs within the selected subset. '+
+               'A partial final test window is not evaluated.')
+    signature=results_signature(data,model,window,lead,interval,safety,initial,train,
+                                test,weight,selected_n,selection)
+
+    st.markdown('### 3 · Run rolling-origin evaluation')
+    st.caption('Orders are placed after demand in period t, only at test-relative periods 0, I, 2I, …; they arrive at the **start of t+L+1**. Existing future receipts are included in the projected stock; newly placed orders are not.')
+    if selected_n>50:
         st.warning('More than 50 model retrainings requested; this can be slow for neural networks and tree ensembles. Increase the test window length to reduce computation.')
-    if not st.button('▶ Run policy backtest',type='primary',use_container_width=True,key='sim_run'):
+    clicked=st.button('▶ Run policy backtest',type='primary',use_container_width=True,key='sim_run')
+    if clicked:
+        if n_complete<1:
+            st.error('No complete test windows. Reduce initial training size or test window length.')
+            return
+        try:
+            settings=PolicySettings(lead_time=int(lead),review_interval=int(interval),
+                safety_coefficient=float(safety), context_window=int(window),
+                initial_inventory=float(initial),model=model,test_horizon=int(test),
+                initial_train_periods=int(train),stockout_weight=float(weight),
+                max_windows=int(selected_n),window_selection=selection)
+            bar=st.progress(0,text='Fitting forecasting models and simulating inventory…')
+            def update(i,n):bar.progress(i/n,text=f'Completed {i}/{n} test windows')
+            with st.spinner('Backtesting…'):
+                summary,trajectories=rolling_backtest(data['demand'].to_numpy(),settings,progress=update)
+            bar.empty()
+            st.session_state['sim_results']={'signature':signature,
+                'summary':summary,'trajectories':trajectories}
+        except Exception as exc:
+            st.error(f'Backtest failed: {exc}')
+            return
+    stored=st.session_state.get('sim_results')
+    if stored is None:
         st.info('Configure the simulation above, then click Run policy backtest.')
         return
-    try:
-        settings=PolicySettings(lead_time=int(lead),review_interval=int(interval),
-            safety_coefficient=float(safety), context_window=int(window),
-            initial_inventory=float(initial),model=model,test_horizon=int(test),
-            initial_train_periods=int(train),stockout_weight=float(weight))
-        bar=st.progress(0,text='Fitting forecasting models and simulating inventory…')
-        def update(i,n):bar.progress(i/n,text=f'Completed {i}/{n} test windows')
-        with st.spinner('Backtesting…'):
-            summary,trajectories=rolling_backtest(data['demand'].to_numpy(),settings,progress=update)
-        bar.empty()
-    except Exception as exc:
-        st.error(f'Backtest failed: {exc}');return
-    st.success(f'Completed {len(summary)} chronological out-of-sample test windows.')
+    if stored['signature']!=signature:
+        st.warning('The input data or settings have changed since this backtest was run. '
+                   'The results below are from the previous configuration. '
+                   'Click **Run policy backtest** to recompute.')
+    summary=stored['summary']
+    trajectories=stored['trajectories']
+    st.success(f'Displaying {len(summary)} completed chronological out-of-sample test windows.')
     st.markdown('### 4 · Performance summary')
     metrics=[('Stockout frequency','stockout_rate'),('Fill rate','fill_rate'),('Normalized avg. inventory','normalized_inventory'),('Composite loss','loss')]
     cols=st.columns(4)
@@ -112,6 +172,25 @@ def show_policy_simulation():
         value=summary[key].mean()
         col.metric(f'Mean {label}',f'{value:.1%}' if key in ('stockout_rate','fill_rate') else f'{value:.3f}')
     st.caption('These are descriptive averages across test windows—not an iid confidence interval. Windows do not overlap, but outcomes may still be dependent through demand dynamics and shared training history.')
+    st.markdown('**Demand forecasting accuracy**')
+    st.caption('Training metrics are in-sample fitted one-step predictions using actual historical demand lags. '
+               'Test metrics are out-of-sample one-step predictions made before each period is observed, '
+               'using previous fulfilled sales as test-time lags. '
+               'The ordering policy uses recursive multi-step forecasts, which these one-step metrics do not directly measure.')
+    train_cols=st.columns(4)
+    for col,key,label in zip(train_cols,('train_rmse','train_mae','train_wape','train_bias'),
+                              ('Training RMSE','Training MAE','Training WAPE','Training bias')):
+        val=summary[key].mean()
+        col.metric(label, f'{val:.1%}' if key.endswith('wape') else f'{val:.3f}')
+    test_cols=st.columns(4)
+    for col,key,label in zip(test_cols,('test_rmse','test_mae','test_wape','test_bias'),
+                              ('Test RMSE','Test MAE','Test WAPE','Test bias')):
+        val=summary[key].mean()
+        col.metric(label, f'{val:.1%}' if key.endswith('wape') else f'{val:.3f}')
+    st.dataframe(summary[['run','train_size','test_start','test_end',
+        'train_rmse','train_mae','train_wape','train_bias',
+        'test_rmse','test_mae','test_wape','test_bias']],hide_index=True,use_container_width=True)
+    st.markdown('**Inventory performance distributions**')
     a,b=st.columns(2)
     with a:histogram(summary,'stockout_rate','Stockout frequency per test window')
     with b:histogram(summary,'normalized_inventory','Avg. inventory / avg. demand')
@@ -126,7 +205,7 @@ def show_policy_simulation():
     st.markdown('### 5 · Inspect a simulated inventory trajectory')
     chosen=st.selectbox('Select backtest run',summary.run.astype(int).tolist(),key='sim_pick_run')
     tr=trajectories.loc[trajectories.run==chosen].copy()
-    inventory_plot=tr[['period','ending_inventory','demand','fulfilled_sales']].melt(id_vars='period',var_name='series',value_name='units')
+    inventory_plot=tr[['period','ending_inventory','demand','fulfilled_sales','one_step_forecast']].melt(id_vars='period',var_name='series',value_name='units')
     st.altair_chart(alt.Chart(inventory_plot).mark_line().encode(x=alt.X('period:Q',title='Historical period'),y=alt.Y('units:Q'),color='series:N',tooltip=['period','series',alt.Tooltip('units:Q',format='.1f')]).properties(height=300),use_container_width=True)
     orders=tr[(tr.order_placed>0) | (tr.receipts>0)][['period','order_placed','receipts']]
     st.markdown('**Order placement and receipts**')
@@ -136,23 +215,6 @@ def show_policy_simulation():
     st.dataframe(tr,hide_index=True,use_container_width=True)
     st.download_button('Download all simulation trajectories',trajectories.to_csv(index=False),'policy_backtest_trajectories.csv','text/csv',key='sim_traj_download')
 
-    with st.expander('6 · Methodology, assumptions, and interpretation'):
-        st.markdown(r'''
-**Forecast training.** In test run $b$, train exclusively on observations $0,\ldots,s_b-1$. A supervised sample has $W$ historical lags and the following period's demand as its target. Refit the selected model from scratch at each window. Moving average uses the most recent $W$ available observations and does not estimate trainable parameters.
-
-**Recursive forecasts.** Starting at the end of a simulated period $t$, forecast demand at $t+1$ and append that forecast to the lagged input to forecast $t+2$, continuing for $L+I$ steps. Negative model predictions are clipped to zero.
-
-**Test information.** The uploaded time series is assumed to represent unconstrained demand, which is used to calculate lost demand and evaluate the policy. However, only *fulfilled sales* are appended to forecasting features during the test window: if a stockout occurs, the model does not observe the portion of demand it could not serve. This intentionally introduces censoring in test-time features.
-
-**Projected inventory.** Let $S_t$ be ending inventory and $R_u^{old}$ pipeline receipts from previously placed orders. The projected inventory just before the new order arrives is
-$$\widehat S_{t+L|t}=S_t+\sum_{u=t+1}^{t+L}R_u^{old}-\sum_{h=1}^{L}\widehat D_{t+h|t}.$$
-Negative projected inventory indicates projected shortage; the actual simulation uses lost sales and never allows physical inventory below zero. Consequently, the projection is a *net-stock approximation* and may result in conservative ordering when stockouts intervene.
-
-**Order timing.** At the end of review period $t$, set target $T_t=(1+\alpha)\sum_{h=L+1}^{L+I}\widehat D_{t+h|t}$ and order $Q_t=\max(0,\lceil T_t-\widehat S_{t+L|t}\rceil)$. The order arrives at the start of period $t+L+1$. No additional order cap, order cost, partial receipt, returns, or supplier delay is simulated.
-
-**Evaluation.** Stockout frequency is the share of test periods with at least one unfulfilled unit. Fill rate equals one minus total lost units divided by total demand. Normalized average inventory is mean ending stock divided by mean demand (with a tiny denominator floor). Composite loss is $w\cdot\mathrm{OOS}+(1-w)\cdot\mathrm{NormalizedInventory}$.
-
-**Repeated test runs.** Expanding-window rolling-origin evaluation uses test windows of equal length without overlap. Each starts from the same user-entered initial stock, has an empty pipeline, and trains on all observations strictly before that window. The test windows share historical training data. Their results form an *empirical distribution across historical regimes*, not independently sampled realizations of a known population. Report percentiles descriptively rather than treating them as confidence intervals. For dependence-aware uncertainty estimation, a carefully designed blocked resampling procedure would be an additional future module.
-
-**Limits.** Performance is sensitive to initial stock, window length, forecast misspecification, and historical demand regime. This is a backtest, not a guarantee about future inventory outcomes. The user is responsible for whether historical demand is measured correctly and whether the fixed lead-time and lost-sales assumptions fit their business.
-''')
+    st.info('For the mathematical derivation, forecasting metrics, simulation conventions, '
+            'rolling-origin selection and interpretation, open **Methodology & computation** '
+            'from the sidebar → **Inventory policy simulation** section.')

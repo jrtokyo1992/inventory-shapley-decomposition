@@ -1,5 +1,6 @@
 import sys
-sys.path.insert(0,'/mnt/data/build/inventory_shapley_app')
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parent))
 import numpy as np
 from policy_simulation_engine import PolicySettings, rolling_backtest, one_window, demo_demand
 
@@ -36,3 +37,26 @@ for model in ('Ridge','Random forest','Gradient boosting','MLP'):
     assert (t.lost_demand>=0).all()
     print(model,round(s.iloc[0].loss,4))
 print('ALL TESTS PASSED')
+
+# New: window count and choice of chronological subset.
+series=demo_demand(200).demand.to_numpy()
+config=PolicySettings(model='Moving average',context_window=5,initial_train_periods=60,
+                      test_horizon=20,max_windows=3,window_selection='Most recent')
+s,t=rolling_backtest(series,config)
+assert len(s)==3 and s.test_start.tolist()==[140,160,180]
+assert np.isfinite(s[['train_rmse','test_rmse','train_mae','test_mae','train_bias','test_bias']]).all().all()
+assert (s.train_wape>=0).all() and (s.test_wape>=0).all()
+config=PolicySettings(model='Moving average',context_window=5,initial_train_periods=60,
+                      test_horizon=20,max_windows=2,window_selection='Earliest')
+s,t=rolling_backtest(series,config)
+assert s.test_start.tolist()==[60,80]
+assert set(['one_step_forecast','demand']).issubset(t.columns)
+
+# No lookahead: the first test forecast must come from preceding training observations.
+const=np.full(100,10.)
+cfg=PolicySettings(model='Moving average',context_window=4,initial_train_periods=30,
+                   test_horizon=20, initial_inventory=500)
+s,t=rolling_backtest(const,cfg)
+assert np.allclose(t.one_step_forecast,10.)
+assert np.allclose(s.train_rmse,0.) and np.allclose(s.test_rmse,0.)
+print('ADDITIONAL V4 TESTS PASSED')
