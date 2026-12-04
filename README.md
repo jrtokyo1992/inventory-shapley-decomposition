@@ -58,3 +58,9 @@ not independent-replicate confidence intervals.
 - Choose **number of chronological test windows** and whether to evaluate the **earliest** or **most recent** eligible complete non-overlapping windows. The maximum available count is floor((N - initial_training_periods) / test_window_length). For the "most recent" option, candidates remain anchored to the initial training boundary and any incomplete trailing window is excluded.
 
 The prior **Analysis dashboard** remains unchanged in its computational behavior.
+
+## Version 5: clearer policy-performance charts
+
+- For fewer than 10 windows, inventory-performance distributions are displayed as per-run dot plots rather than thin, misleading histogram bars. For 10+ windows, the app shows a genuine count histogram with mean/median reference lines and hover information identifying contributing run IDs. Choose `Individual windows` or `Histogram` to override the default.
+- Historical-window performance is now displayed with **three independent bar charts** (stockout frequency, normalized average inventory, composite loss), not overlaid lines on a common y-axis.
+- Computation documentation explains these display choices. The Shapley attribution dashboard and existing simulator algorithms are unchanged.

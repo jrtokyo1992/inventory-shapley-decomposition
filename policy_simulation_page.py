@@ -33,32 +33,88 @@ def load_demand_table(raw):
     return data
 
 
-def histogram(df, field, name):
-    """Histogram bins with correct constituent run IDs (not a misleading count-only tooltip)."""
-    values=df[field].to_numpy(float)
-    if len(values)==0:return
-    if np.isclose(values.min(),values.max()):
+def performance_distribution(df, field, label, mode='Automatic'):
+    """Small samples: ordered observations. Larger samples: genuine count histogram.
+
+    Histogram counts are created explicitly so hover identifies bin membership.
+    """
+    values = df[field].to_numpy(dtype=float)
+    if not len(values):
+        return
+    use_points = mode == 'Individual windows' or (mode == 'Automatic' and len(values) < 10)
+    if use_points:
+        points = df[['run', field]].copy()
+        points['run_label'] = 'Run ' + points['run'].astype(int).astype(str)
+        # Quantitative x makes the distribution's spread visible; categorical y preserves each run.
+        chart = alt.Chart(points).mark_circle(size=110, color='#508b9d').encode(
+            x=alt.X(f'{field}:Q', title=label, scale=alt.Scale(zero=False)),
+            y=alt.Y('run_label:N', title='Test window', sort=alt.SortField(field='run', order='ascending')),
+            tooltip=[alt.Tooltip('run:O', title='Run'),
+                     alt.Tooltip(f'{field}:Q', title=label, format='.4f')]
+        ).properties(height=max(170, min(360, 36*len(points)+45)))
+        st.altair_chart(chart, use_container_width=True)
+        st.caption(f'{len(values)} windows: individual results are shown instead of a sparsely populated histogram.')
+        return
+
+    if np.isclose(values.min(), values.max()):
         half=max(abs(values[0])*.05, .005)
         edges=np.array([values[0]-half, values[0]+half])
     else:
-        edges=np.linspace(values.min()-1e-9, values.max()+1e-9, min(13,len(values)+1))
-    bins=np.clip(np.searchsorted(edges,values,side='right')-1,0,len(edges)-2)
+        n_bins=min(12, max(4, int(np.ceil(np.sqrt(len(values))))))
+        edges=np.linspace(values.min()-1e-9, values.max()+1e-9, n_bins+1)
+    bins=np.clip(np.searchsorted(edges, values, side='right')-1, 0, len(edges)-2)
     rows=[]
     for k in range(len(edges)-1):
         mask=bins==k
-        if not mask.any():continue
         runids=df.loc[mask,'run'].astype(int).tolist()
-        rows.append({'bin_start':float(edges[k]),'bin_end':float(edges[k+1]),
-                     'n_windows':len(runids),'runs':', '.join(map(str,runids)),
+        rows.append({'bin_start':float(edges[k]), 'bin_end':float(edges[k+1]),
+                     'n_windows':len(runids),
+                     'runs':', '.join(map(str,runids)) if runids else 'None',
                      'range':f'{edges[k]:.4f} – {edges[k+1]:.4f}'})
-    chart=alt.Chart(pd.DataFrame(rows)).mark_bar(color='#508b9d').encode(
-        x=alt.X('bin_start:Q',title=name,scale=alt.Scale(zero=False)),
+    bars=alt.Chart(pd.DataFrame(rows)).mark_bar(color='#508b9d').encode(
+        x=alt.X('bin_start:Q', title=label, scale=alt.Scale(zero=False)),
         x2='bin_end:Q',
-        y=alt.Y('n_windows:Q',title='Number of test windows',axis=alt.Axis(tickMinStep=1)),
+        y=alt.Y('n_windows:Q', title='Number of test windows',
+                scale=alt.Scale(zero=True), axis=alt.Axis(tickMinStep=1)),
         tooltip=[alt.Tooltip('range:N',title='Value interval'),
                  alt.Tooltip('n_windows:Q',title='Window count'),
                  alt.Tooltip('runs:N',title='Run IDs')])
-    st.altair_chart(chart.properties(height=255),use_container_width=True)
+    markers=pd.DataFrame({'value':[float(np.mean(values)),float(np.median(values))],
+                          'statistic':['Mean','Median']})
+    rules=alt.Chart(markers).mark_rule(strokeDash=[5,4],strokeWidth=2).encode(
+        x='value:Q', color=alt.Color('statistic:N',
+            scale=alt.Scale(domain=['Mean','Median'],range=['#be6a30','#7356a5'])),
+        tooltip=['statistic:N',alt.Tooltip('value:Q',format='.4f')])
+    st.altair_chart((bars+rules).properties(height=255).resolve_scale(x='shared'),
+                    use_container_width=True)
+    st.caption(f'{len(values)} windows · Mean and median shown by dashed reference lines.')
+
+
+def historical_window_bars(summary):
+    """Three side-by-side bar plots with independent scales and readable units."""
+    plots=[('stockout_rate','Stockout frequency','%'),
+           ('normalized_inventory','Avg. inventory / avg. demand','ratio'),
+           ('loss','Composite loss','loss')]
+    cols=st.columns(3)
+    for col,(field,label,kind) in zip(cols,plots):
+        plot_data=summary[['run',field]].copy()
+        if kind=='%':
+            plot_data['display_value']=plot_data[field]*100
+            unit='%'
+        else:
+            plot_data['display_value']=plot_data[field]
+            unit=''
+        with col:
+            st.caption(label)
+            chart=alt.Chart(plot_data).mark_bar(color='#508b9d').encode(
+                x=alt.X('run:O', title='Test window',
+                        axis=alt.Axis(labelAngle=0)),
+                y=alt.Y('display_value:Q', title=('Percent (%)' if kind=='%' else label),
+                        scale=alt.Scale(zero=True)),
+                tooltip=[alt.Tooltip('run:O',title='Run'),
+                         alt.Tooltip('display_value:Q',title=label,format='.2f')]
+            ).properties(height=275)
+            st.altair_chart(chart,use_container_width=True)
 
 
 def results_signature(data, model, window, lead, interval, safety, initial, train,
@@ -191,15 +247,19 @@ def show_policy_simulation():
         'train_rmse','train_mae','train_wape','train_bias',
         'test_rmse','test_mae','test_wape','test_bias']],hide_index=True,use_container_width=True)
     st.markdown('**Inventory performance distributions**')
+    distribution_mode=st.radio('Distribution display',
+        ['Automatic','Individual windows','Histogram'],horizontal=True,
+        key='sim_distribution_mode',
+        help='Automatic shows individual window observations for fewer than 10 runs; otherwise a histogram.')
     a,b=st.columns(2)
-    with a:histogram(summary,'stockout_rate','Stockout frequency per test window')
-    with b:histogram(summary,'normalized_inventory','Avg. inventory / avg. demand')
+    with a:performance_distribution(summary,'stockout_rate','Stockout frequency',distribution_mode)
+    with b:performance_distribution(summary,'normalized_inventory','Avg. inventory / avg. demand',distribution_mode)
     st.markdown('**Distribution summary across windows**')
     desc=summary[[x[1] for x in metrics]].describe(percentiles=[.05,.25,.5,.75,.95]).T
     st.dataframe(desc,use_container_width=True)
     st.markdown('**Performance over historical test windows**')
-    trend=summary[['run','stockout_rate','normalized_inventory','loss']].melt(id_vars='run',var_name='metric',value_name='value')
-    st.altair_chart(alt.Chart(trend).mark_line(point=True).encode(x=alt.X('run:O',title='Test window'),y=alt.Y('value:Q'),color='metric:N',tooltip=['run','metric',alt.Tooltip('value:Q',format='.3f')]).properties(height=280),use_container_width=True)
+    st.caption('Bar charts use separate vertical scales, so stockout frequency is not hidden by the larger inventory ratio.')
+    historical_window_bars(summary)
     st.dataframe(summary,hide_index=True,use_container_width=True)
     st.download_button('Download window-level performance',summary.to_csv(index=False),'policy_backtest_summary.csv','text/csv',key='sim_sum_download')
     st.markdown('### 5 · Inspect a simulated inventory trajectory')
